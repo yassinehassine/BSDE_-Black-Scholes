@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <title>Deep BSDE Training</title>
+
+    <style>
+        body { font-family: Arial; max-width: 800px; margin: auto; }
+        input, select, button {
+            width: 100%; padding: 8px; margin: 6px 0; font-size: 16px;
+        }
+        button { background:black; color:white; cursor:pointer; }
+        .chart { height: 350px; margin-top: 20px; }
+    </style>
+</head>
+
+<body>
+
+<h2>Deep BSDE Training</h2>
+
+<label>Option Type</label>
+<select id="option_type">
+    <option value="call">Call</option>
+    <option value="put" selected>Put</option>
+</select>
+
+<label>Dimension</label>
+<input id="dimension" type="number" value="1" min="1">
+
+<label>Iterations</label>
+<input id="iterations" type="number" value="500" min="1">
+
+<label>Maturity (T)</label>
+<input id="maturity" type="number" value="1.0" step="0.1" min="0.1">
+
+<label>Risk-free Rate (r)</label>
+<input id="r" type="number" value="0.02" step="0.01" min="0">
+
+<label>Volatility (σ)</label>
+<input id="sigma" type="number" value="0.2" step="0.01" min="0.01">
+
+<label>Initial Stock Price (S₀)</label>
+<input id="S0" type="number" value="100" step="1" min="1">
+
+<label>Strike Price (K)</label>
+<input id="strike" type="number" value="100" step="1" min="1">
+
+<button onclick="startTraining()">Start Training</button>
+
+<h3 id="final_price_display"></h3>
+
+<div id="loss_chart" class="chart"></div>
+<div id="price_chart" class="chart"></div>
+
+<script>
+let loss_x = [], loss_y = [];
+let price_x = [], price_y = [];
+let currentSocket = null;
+
+// Initialize charts with proper layout
+const lossLayout = {
+    title: "Training Loss",
+    xaxis: { title: "Iteration" },
+    yaxis: { title: "Loss", type: "log" },
+    showlegend: true
+};
+
+const priceLayout = {
+    title: "Price Evolution (Y₀)",
+    xaxis: { title: "Iteration" },
+    yaxis: { title: "Price" },
+    showlegend: true
+};
+
+Plotly.newPlot("loss_chart", [{
+    x: [], y: [], mode:"lines+markers", name:"Loss", line:{color:"blue"}
+}], lossLayout);
+
+Plotly.newPlot("price_chart", [{
+    x: [], y: [], mode:"lines+markers", name:"Price Y₀", line:{color:"red"}
+}], priceLayout);
+
+function startTraining() {
+    // Reset arrays and charts
+    loss_x = [];
+    loss_y = [];
+    price_x = [];
+    price_y = [];
+    
+    // Clear previous charts
+    Plotly.newPlot("loss_chart", [{
+        x: [], y: [], mode:"lines+markers", name:"Loss", line:{color:"blue"}
+    }], lossLayout);
+    
+    Plotly.newPlot("price_chart", [{
+        x: [], y: [], mode:"lines+markers", name:"Price Y₀", line:{color:"red"}
+    }], priceLayout);
+    
+    document.getElementById("final_price_display").innerHTML = "";
+
+    // Close previous socket if exists
+    if (currentSocket) {
+        currentSocket.close();
+    }
+
+    currentSocket = new WebSocket("ws://127.0.0.1:8000/ws/training");
+
+    currentSocket.onopen = () => {
+        currentSocket.send(JSON.stringify({
+            option_type: document.getElementById("option_type").value,
+            dimension: parseInt(document.getElementById("dimension").value),
+            n_iterations: parseInt(document.getElementById("iterations").value),
+            maturity: parseFloat(document.getElementById("maturity").value),
+            r: parseFloat(document.getElementById("r").value),
+            sigma: parseFloat(document.getElementById("sigma").value),
+            S0: parseFloat(document.getElementById("S0").value),
+            strike: parseFloat(document.getElementById("strike").value),
+            n_steps: 50,
+            batch_size: 64,
+            learning_rate: 0.001,
+            hidden_dim: 128,
+            depth: 4
+        }));
+    };
+
+    currentSocket.onmessage = (event) => {
+        let data = JSON.parse(event.data);
+        console.log("Received data:", data);
+
+        // Final result
+        if (data.done === true) {
+            document.getElementById("final_price_display").innerHTML =
+                "<b>Final Price (Y₀): " + data.final_price.toFixed(4) + "</b>";
+            return;
+        }
+
+        // Update loss curve (skip iteration 0 for loss, but show initial price)
+        if (data.iteration === 0) {
+            // Only add initial price, loss is 0 at start
+            price_x.push(0);
+            price_y.push(data.price);
+            console.log("Initial price:", data.price);
+            // Update price chart only
+            Plotly.update("price_chart", {
+                x: [price_x],
+                y: [price_y]
+            }, {}, [0]);
+        } else {
+            // Add both loss and price for iterations > 0
+            loss_x.push(data.iteration);
+            loss_y.push(data.loss);
+            price_x.push(data.iteration);
+            price_y.push(data.price);
+            
+            console.log(`Iteration ${data.iteration}: Loss=${data.loss}, Price=${data.price}`);
+            
+            // Update both charts
+            Plotly.update("loss_chart", {
+                x: [loss_x],
+                y: [loss_y]
+            }, {}, [0]);
+            
+            Plotly.update("price_chart", {
+                x: [price_x],
+                y: [price_y]
+            }, {}, [0]);
+        }
+    };
+
+    currentSocket.onerror = (error) => {
+        console.error("WebSocket error:", error);
+    };
+
+    currentSocket.onclose = () => {
+        console.log("WebSocket closed.");
+        currentSocket = null;
+    };
+}
+</script>
+
+</body>
+</html>
