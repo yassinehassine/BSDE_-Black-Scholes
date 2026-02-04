@@ -26,6 +26,14 @@ async def websocket_training(ws: WebSocket):
     config = await ws.receive_json()
     closed = False
 
+    # Extract initial_price, ensuring it's a float or None
+    initial_price = config.get("initial_price")
+    if initial_price is not None:
+        try:
+            initial_price = float(initial_price)
+        except (ValueError, TypeError):
+            initial_price = None
+
     # Build model
     model = DeepBSDE(
         dim=config["dimension"],
@@ -37,16 +45,20 @@ async def websocket_training(ws: WebSocket):
         strike=config["strike"],
         hidden_dim=config["hidden_dim"],
         depth=config["depth"],
-        option_type=config["option_type"]
+        option_type=config["option_type"],
+        initial_price=initial_price,  # float or None
+        mode=config.get("mode", "trainable")  # Default to "trainable" if not provided
     )
 
     # Send initial price at iteration 0
     initial_price = float(model.Y0.detach().cpu().item())
+    initial_stock = float(config["S0"])
     try:
         await ws.send_json({
             "iteration": 0,
             "loss": 0.0,
-            "price": initial_price
+            "price": initial_price,
+            "avg_stock": initial_stock
         })
     except:
         closed = True
@@ -55,9 +67,9 @@ async def websocket_training(ws: WebSocket):
     callback_data = []
     
     # Callback function that collects data from thread
-    def callback(it, loss, price):
+    def callback(it, loss, price, avg_stock):
         if not closed:
-            callback_data.append((it, loss, price))
+            callback_data.append((it, loss, price, avg_stock))
     
     # Task to periodically send collected callbacks
     async def send_callbacks():
@@ -69,13 +81,14 @@ async def websocket_training(ws: WebSocket):
                 callback_data.clear()
                 
                 # Send all collected updates
-                for it, loss, price in data_to_send:
+                for it, loss, price, avg_stock in data_to_send:
                     if not closed:
                         try:
                             await ws.send_json({
                                 "iteration": it,
                                 "loss": loss,
-                                "price": price
+                                "price": price,
+                                "avg_stock": avg_stock
                             })
                         except:
                             closed = True
@@ -91,7 +104,7 @@ async def websocket_training(ws: WebSocket):
     executor = ThreadPoolExecutor(max_workers=1)
     
     try:
-        final_price = await loop.run_in_executor(
+        final_price, final_stock = await loop.run_in_executor(
             executor,
             model.train_model,
             config["n_iterations"],
@@ -113,7 +126,7 @@ async def websocket_training(ws: WebSocket):
 
     # Send last message
     if not closed:
-        await ws.send_json({"done": True, "final_price": final_price})
+        await ws.send_json({"done": True, "final_price": final_price, "final_avg_stock": final_stock})
 
     try:
         await ws.close()

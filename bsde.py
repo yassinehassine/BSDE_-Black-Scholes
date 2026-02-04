@@ -84,6 +84,14 @@ class ZNet(nn.Module):
 class DeepBSDE(nn.Module):
     """
     Deep BSDE pour Black-Scholes haute dimension avec ZNet.
+    
+    Mathematical context:
+    - Y₀ represents the option price (premium) at time t=0
+    - In the BSDE framework: dY_t = -r*Y_t*dt + Z_t*dW_t, with terminal condition Y_T = payoff(S_T)
+    - The Deep BSDE method learns Y₀ by minimizing the loss: E[(Y_T - payoff(S_T))²]
+    - When initial_price is provided:
+      * "fixed" mode: Y₀ is set to the user-provided premium and remains constant (not trainable)
+      * "trainable" mode: Y₀ is initialized to the user-provided premium but can be optimized
     """
     def __init__(
         self,
@@ -97,6 +105,8 @@ class DeepBSDE(nn.Module):
         hidden_dim: int = 128,
         depth: int = 4,
         option_type: str = "call",
+        initial_price: float | None = None,
+        mode: str = "trainable",
     ):
         super().__init__()
         self.dim = dim
@@ -108,9 +118,22 @@ class DeepBSDE(nn.Module):
         self.K = strike if strike is not None else S0
         self.dt = T / n_steps
         self.option_type = option_type.lower()
-
-        # Paramètre appris = prix initial Y0
-        self.Y0 = nn.Parameter(torch.tensor(0.0))
+        
+        # Handle initial_price and mode
+        mode = mode.lower()
+        if mode not in ["fixed", "trainable"]:
+            raise ValueError("mode must be 'fixed' or 'trainable'")
+        
+        self.mode = mode
+        initial_value = initial_price if initial_price is not None else 0.0
+        
+        # Ensure tensor is float32 for gradient computation
+        if mode == "fixed":
+            # Y₀ is fixed (not trainable) - use register_buffer
+            self.register_buffer("Y0", torch.tensor(initial_value, dtype=torch.float32))
+        else:  # trainable
+            # Y₀ is trainable but initialized with initial_price
+            self.Y0 = nn.Parameter(torch.tensor(initial_value, dtype=torch.float32))
 
         # Réseau profond Z(t,S)
         self.z_net = ZNet(dim=dim, hidden_dim=hidden_dim, depth=depth)
@@ -179,7 +202,7 @@ class DeepBSDE(nn.Module):
             Y = Y - self.r * Y * dt + (Z * dW).sum(dim=1)
 
         payoff = self.payoff(S, option_type)
-        return Y, payoff
+        return Y, payoff, S
 
     # ------------------------------------------------------------
     # ENTRAÎNEMENT + CALLBACK ASYNC
@@ -198,29 +221,41 @@ class DeepBSDE(nn.Module):
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self.to(device)
-        optimizer = optim.Adam(self.parameters(), lr=lr)
+        
+        # In "fixed" mode, only optimize Z-net parameters (Y₀ is fixed)
+        # In "trainable" mode, optimize all parameters including Y₀
+        if self.mode == "fixed":
+            # Only train Z-net, Y₀ is fixed
+            optimizer = optim.Adam(self.z_net.parameters(), lr=lr)
+        else:
+            # Train both Y₀ and Z-net
+            optimizer = optim.Adam(self.parameters(), lr=lr)
 
         option_type = option_type.lower()
+
+        last_avg_stock = float(self.S0)
 
         for it in range(1, n_iterations + 1):
             optimizer.zero_grad()
 
-            Y_T, payoff = self.simulate_batch(batch_size, device, option_type)
+            Y_T, payoff, S_final = self.simulate_batch(batch_size, device, option_type)
             loss = torch.mean((Y_T - payoff) ** 2)
 
             loss.backward()
             optimizer.step()
 
             price = float(self.Y0.detach().cpu().item())
+            avg_stock = float(S_final.mean().detach().cpu().item())
+            last_avg_stock = avg_stock
 
             # Callback (synchronous, will be handled by queue in main.py)
             if callback is not None:
                 try:
-                    callback(it, float(loss.item()), price)
+                    callback(it, float(loss.item()), price, avg_stock)
                 except:
                     pass
 
             if verbose and it % 100 == 0:
                 print(f"[{it}/{n_iterations}] Loss={loss.item():.6f}, Price={price:.4f}")
 
-        return float(self.Y0.detach().cpu().item())
+        return float(self.Y0.detach().cpu().item()), last_avg_stock

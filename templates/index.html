@@ -46,16 +46,29 @@
 <label>Strike Price (K)</label>
 <input id="strike" type="number" value="100" step="1" min="1">
 
+<label>Initial Option Price / Premium (Y₀)</label>
+<input id="initial_price" type="number" value="" step="0.01" placeholder="Leave empty for default (0.0)">
+<small style="color: #666;">Y₀ is the option price at time t=0. This is the premium you pay/receive for the option.</small>
+
+<label>Y₀ Mode</label>
+<select id="mode">
+    <option value="trainable" selected>Trainable (Y₀ initialized with input value, can be optimized)</option>
+    <option value="fixed">Fixed (Y₀ set to input value, not trainable)</option>
+</select>
+
 <button onclick="startTraining()">Start Training</button>
 
 <h3 id="final_price_display"></h3>
+<h3 id="final_stock_display"></h3>
 
 <div id="loss_chart" class="chart"></div>
 <div id="price_chart" class="chart"></div>
+<div id="stock_chart" class="chart"></div>
 
 <script>
 let loss_x = [], loss_y = [];
 let price_x = [], price_y = [];
+let stock_x = [], stock_y = [];
 let currentSocket = null;
 
 // Initialize charts with proper layout
@@ -81,12 +94,25 @@ Plotly.newPlot("price_chart", [{
     x: [], y: [], mode:"lines+markers", name:"Price Y₀", line:{color:"red"}
 }], priceLayout);
 
+const stockLayout = {
+    title: "Average Terminal Stock Price",
+    xaxis: { title: "Iteration" },
+    yaxis: { title: "Average Stock Price" },
+    showlegend: true
+};
+
+Plotly.newPlot("stock_chart", [{
+    x: [], y: [], mode:"lines+markers", name:"Avg Stock", line:{color:"green"}
+}], stockLayout);
+
 function startTraining() {
     // Reset arrays and charts
     loss_x = [];
     loss_y = [];
     price_x = [];
     price_y = [];
+    stock_x = [];
+    stock_y = [];
     
     // Clear previous charts
     Plotly.newPlot("loss_chart", [{
@@ -96,8 +122,14 @@ function startTraining() {
     Plotly.newPlot("price_chart", [{
         x: [], y: [], mode:"lines+markers", name:"Price Y₀", line:{color:"red"}
     }], priceLayout);
+
+    Plotly.newPlot("stock_chart", [{
+        x: [], y: [], mode:"lines+markers", name:"Avg Stock", line:{color:"green"}
+    }], stockLayout);
     
     document.getElementById("final_price_display").innerHTML = "";
+    const stockDisplay = document.getElementById("final_stock_display");
+    if (stockDisplay) stockDisplay.innerHTML = "";
 
     // Close previous socket if exists
     if (currentSocket) {
@@ -107,7 +139,8 @@ function startTraining() {
     currentSocket = new WebSocket("ws://127.0.0.1:8000/ws/training");
 
     currentSocket.onopen = () => {
-        currentSocket.send(JSON.stringify({
+        const initialPriceInput = document.getElementById("initial_price").value;
+        const payload = {
             option_type: document.getElementById("option_type").value,
             dimension: parseInt(document.getElementById("dimension").value),
             n_iterations: parseInt(document.getElementById("iterations").value),
@@ -116,12 +149,20 @@ function startTraining() {
             sigma: parseFloat(document.getElementById("sigma").value),
             S0: parseFloat(document.getElementById("S0").value),
             strike: parseFloat(document.getElementById("strike").value),
+            mode: document.getElementById("mode").value,
             n_steps: 50,
             batch_size: 64,
             learning_rate: 0.001,
             hidden_dim: 128,
             depth: 4
-        }));
+        };
+        
+        // Only include initial_price if provided (not empty)
+        if (initialPriceInput && initialPriceInput.trim() !== "") {
+            payload.initial_price = parseFloat(initialPriceInput);
+        }
+        
+        currentSocket.send(JSON.stringify(payload));
     };
 
     currentSocket.onmessage = (event) => {
@@ -132,6 +173,10 @@ function startTraining() {
         if (data.done === true) {
             document.getElementById("final_price_display").innerHTML =
                 "<b>Final Price (Y₀): " + data.final_price.toFixed(4) + "</b>";
+            if (data.final_avg_stock !== undefined) {
+                document.getElementById("final_stock_display").innerHTML =
+                    "<b>Final Avg Stock: " + data.final_avg_stock.toFixed(4) + "</b>";
+            }
             return;
         }
 
@@ -140,11 +185,18 @@ function startTraining() {
             // Only add initial price, loss is 0 at start
             price_x.push(0);
             price_y.push(data.price);
+            stock_x.push(0);
+            stock_y.push(data.avg_stock ?? data.S0 ?? 0);
             console.log("Initial price:", data.price);
             // Update price chart only
             Plotly.update("price_chart", {
                 x: [price_x],
                 y: [price_y]
+            }, {}, [0]);
+            // Update stock chart
+            Plotly.update("stock_chart", {
+                x: [stock_x],
+                y: [stock_y]
             }, {}, [0]);
         } else {
             // Add both loss and price for iterations > 0
@@ -152,6 +204,10 @@ function startTraining() {
             loss_y.push(data.loss);
             price_x.push(data.iteration);
             price_y.push(data.price);
+            if (data.avg_stock !== undefined) {
+                stock_x.push(data.iteration);
+                stock_y.push(data.avg_stock);
+            }
             
             console.log(`Iteration ${data.iteration}: Loss=${data.loss}, Price=${data.price}`);
             
@@ -165,6 +221,13 @@ function startTraining() {
                 x: [price_x],
                 y: [price_y]
             }, {}, [0]);
+
+            if (stock_y.length > 0) {
+                Plotly.update("stock_chart", {
+                    x: [stock_x],
+                    y: [stock_y]
+                }, {}, [0]);
+            }
         }
     };
 
